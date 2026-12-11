@@ -1,6 +1,6 @@
 ---
 title: Rex の New Session をホームではなく scratch (雑用プロジェクト) で開く ─ REX_BLOCK で切り替える
-emoji: 🦖
+emoji: 🐸
 type: tech
 topics:
   - rex
