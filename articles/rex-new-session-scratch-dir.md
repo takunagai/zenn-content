@@ -11,6 +11,16 @@ topics:
 published: true
 ---
 
+:::message alert
+**この記事の設定は、今は入れないでください。**
+
+2026-12-16 公開の Rex for Mac 1.0.1（Build 2429）で、Settings → Terminal → New Sessions に Default folder が追加されました。新しい Rex セッションの開始フォルダを、Rex 側で指定できます（[changelog](https://www.superlogical.com/rex/changelog)、[Mac settings](https://www.superlogical.com/rex/docs/reference/mac-settings)）。Default folder に `~/Projects/scratch` を設定してください。
+
+すでに `~/.zshrc` の分岐を入れた方は、記事後半の「Rex に設定が入ったら元に戻す」の手順で分岐を消してから、Default folder を設定してください。`~/.zshrc` の分岐は、ホームで始まったシェルすべてに効きます。そのため、プロジェクトの Rex セッションでペインを分割したときも scratch に移ってしまいます（私の環境でも 2026-12-17 に起きました）。Default folder は、新しい Rex セッションにだけ効きます。
+
+以下の本文は、まだこの設定がなかった 2026-12-09 時点（Build 2429 より前の 1.0.1）の内容です。`REX_BLOCK` で「Rex の中か」を見分ける方法は今も使えるので、記録として残しています。
+:::
+
 ターミナルアプリの [Rex](https://www.superlogical.com/rex) では、サイドバーの New Session ボタンを押すと、ホームディレクトリでシェルが開きます。しかし、ホームで Claude Code で作業することはありません。新しいセッションを開くたびに、まずどこかへ `cd` してから起動していました。ちょっとした質問をしたいだけのときも、この一手間が挟まります。地味に面倒です。
 
 そこで、どのプロジェクトにも属さない雑用のためのフォルダ `~/Projects/scratch` を作り、Rex でホームから開いたターミナルは、最初からこのフォルダで始まるようにしました。
