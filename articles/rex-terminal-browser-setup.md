@@ -31,7 +31,7 @@ published: true
 Rex 以外のターミナルでも、「入れる前に知っておくこと」と「導入手順」の節はそのまま使えます。
 
 :::message
-記事の内容は terminal-browser v0.19.0、Rex 1.0.1（macOS、Apple Silicon）、Claude Code、Codex で、2026-12-08 に確かめたものです。
+記事の内容は terminal-browser v0.19.0、Rex 1.0.1（macOS、Apple Silicon）、Claude Code、Codex で、2026-12-08 に確かめたものです。日本語の IME 入力だけは、2026-12-17 に Rex for Mac 1.0.1 で確かめ直しました。
 :::
 
 ## terminal-browser でできること
@@ -356,11 +356,11 @@ terminal-browser action done
 
 ## 制約
 
-### 日本語を IME で入力できない
+### 日本語の IME 入力（Rex for Mac 1.0.1 で解消）
 
-ブラウザの入力欄で IME を日本語にして打っても、半角の英数字が入ります。日本語は、コピーして `cmd+v` で貼れば入ります。エージェントの `action -- fill` でも入ります。
+導入した時点では、ブラウザの入力欄で IME を日本語にして打っても、半角の英数字が入りました（コピーして `cmd+v` で貼れば入りました）。
 
-terminal-browser は IME の処理を持たず、ターミナルが送ってくる確定済みの文字を Chromium に渡す作りです。どこで日本語が落ちているかは、まだ切り分けていません。
+Rex for Mac 1.0.1（2026-12-16 公開）に上げると、IME で日本語が入るようになりました。Rex の changelog には「Dead keys and input methods such as Japanese now work in programs that ask for every key as an escape code」とあります。terminal-browser はキーをエスケープシーケンスで受け取るので、この修正で直ったと見ています。
 
 ### 重いページは開かない
 
@@ -531,4 +531,4 @@ if __name__ == "__main__":
 - セットアップは、5 か所への skill の symlink と、VS Code 系エディタの設定の書き換えを行います。skill は `skills-choice` に `no` を先に書き、インストールの最後の `setup` を止めれば断れます。`upgrade` では断れないので、版を上げるときも同じ手順で入れます。エディタ設定は断れないので、控えを取ります
 - 版を固定したスクリプトを読み、SHA256 を GitHub のリリースの digest とも照合し、`TERMINAL_BROWSER_SKIP_SETUP=1` で入れました。テレメトリはブラウザの起動前に切ります
 - skill は置かず、`REX_BLOCK` があるときだけ案内を出す SessionStart フックで、Rex の中のエージェントにだけ使い方を渡します。Codex は `/hooks` での承認が要ります
-- 日本語は貼り付けで入れます。重いページは開かず、固まったら別のターミナルから `terminal-browser shutdown` を実行します
+- 日本語の IME 入力は、Rex for Mac 1.0.1 で直りました。重いページは開かず、固まったら別のターミナルから `terminal-browser shutdown` を実行します
