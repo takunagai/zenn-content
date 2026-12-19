@@ -1,5 +1,5 @@
 ---
-title: Claude Code のステータスラインを「見やすさ優先」で育てる — effort 表示と実 JSON ダンプの勘所
+title: Claude Code のステータスラインは左端の4つの数字で決まる ─ コンテキスト・経過時間・5時間枠・7日枠
 emoji: 🐸
 type: tech
 topics:
@@ -10,76 +10,308 @@ topics:
   - jq
 published: true
 ---
-![ステータスライン完成イメージ](/images/claude-code-statusline-design/01.png)
 
-## はじめに
+![入力欄の下に「18% 8m 17%/35% | Opus 5.5 medium | main ~/.claude | statusline の改善 | $3.98 in:177.9k/out:200」と表示された Claude Code の画面。左端の 4 つの数字に、コンテキスト量、最後の会話からの経過時間、5時間制限、週制限の引き出し線が付いている](/images/claude-code-statusline-design/03.png)
 
-Claude Code のステータスライン（status line）は、`reasoning effort` や `thinking`・`fast mode` といった「いまのセッションの状態」を出すと、地味に効きます。effort を上げたつもりで上がっていなかった、thinking を切ったのを忘れていた、といった「気づかない取り違え」が画面の下を見るだけで分かるからです。
+Claude Code を使っていて、こんなことが気になって手が止まりませんか。
 
-ただし情報を足すほど 1 行は散らかります。この記事のテーマは、その両立です。
+- コンテキストは、あとどれくらい残っているのか
+- このセッションは、どれくらい放置していたのか
+- 5 時間枠と 7 日枠は、どこまで使ったのか
 
-- 情報は盛る（effort / thinking / fast / トークン / 料金 / コンテキスト使用率 …）
-- それでも見やすさは落とさない
+私は今、この 3 つを入力欄のすぐ下で見ています。上の画像の、左端の 4 つの数字です。
 
-まず完成形を見せ、すぐ使えるコピペ一式を置きます。そのあとで「なぜこの形なのか」という設計判断と、フィールド名の確認手順（実 JSON のダンプ）を紹介します。仕組みに興味がない方は、コピペの節までで十分動きます。
+```
+18% 8m 17%/35%
+```
 
-## 完成形
+| 数字 | 意味 | 見て決めること |
+| --- | --- | --- |
+| `18%` | コンテキスト使用率 | このまま続けるか、`/compact` や `/clear` で区切るか |
+| `8m` | 最後の応答が終わってからの経過時間 | 放置していたセッションかどうか |
+| `17%` | 5 時間枠の使用率 | 重い作業を今始めるか、リセットを待つか |
+| `35%` | 7 日枠の使用率 | 今週のペースを落とすか |
 
-これが最終的なステータスラインです。
+コンテキストは `/context`、利用枠は `/usage` でも確認できます。ただ、そのたびに手を止めて開くことになります。4 つの数字が常に左端にあると、ほかを見に行かなくて済みます。ステータスラインをいろいろ触ってきましたが、これが一番便利でした。
 
-![完成形のステータスライン](/images/claude-code-statusline-design/02.png)
+もう 1 つ効いているのが、真ん中のセッション名（`statusline の改善`）です。複数のセッションを並べていても、どれが何の作業かを名前で見分けられます。
 
-1 行の内訳はこうなっています（上のスクリーンショットの実際の出力です）。
+この記事では、同じ表示を再現する手順を先に載せ、そのあとで仕組みと、この形にした理由を説明します。
+
+:::message
+2026-12-19 に全面的に書き直しました。書き直す前に紹介していた設定は、末尾の「以前の設定」に残しています。
+動作は macOS、Claude Code 2.1.353、jq 1.8.2 で確かめました。Linux では確かめていません。
+:::
+
+## 同じ表示を作る
+
+必要なのは、スクリプト 1 本と設定 1 か所です。
+
+### 1. jq を入れる
+
+JSON から値を取り出すために `jq` を使います。入っていなければ入れます。
+
+```bash
+brew install jq
+```
+
+### 2. スクリプトを保存する
+
+次の内容を `~/.claude/statusline-command.sh` に保存します。
+
+:::details スクリプト全文（クリックで開閉）
+
+```bash
+#!/bin/bash
+# Claude Code ステータスライン
+# コンテキスト 経過時間 5時間枠/7日枠 | モデル effort | ブランチ ディレクトリ | セッション名 | 料金 トークン
+
+input=$(cat)
+field() { jq -r "$1" <<<"$input"; }
+
+# --- 1. コンテキスト使用率 ---
+context=$(field '.context_window.used_percentage | if . == null then empty else "\(round)%" end')
+
+# --- 2. 最後の応答が終わってからの経過時間 ---
+# 会話ログは 100MB を超えることもあるので、末尾の 2MB だけを読む
+elapsed=""
+transcript=$(field '.transcript_path // empty')
+if [ -f "$transcript" ]; then
+  minutes=$(tail -c 2000000 "$transcript" \
+    | LC_ALL=C grep -E '"subtype":"turn_duration"|"stop_reason":"end_turn"' \
+    | tail -n 1 \
+    | jq -r '(now - (.timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)) / 60 | floor' 2>/dev/null)
+  if [ -n "$minutes" ]; then
+    if [ "$minutes" -lt 1 ]; then elapsed="<1m"
+    elif [ "$minutes" -lt 60 ]; then elapsed="${minutes}m"
+    else elapsed=$(printf '%dh%02dm' $((minutes / 60)) $((minutes % 60))); fi
+  fi
+fi
+
+# --- 3・4. 5時間枠/7日枠の使用率（片方だけ無いときは "-"、両方無ければ出さない）---
+limits=$(field '
+  def percent: if . == null then "-" else "\(round)%" end;
+  .rate_limits
+  | select(.five_hour.used_percentage != null or .seven_day.used_percentage != null)
+  | "\(.five_hour.used_percentage | percent)/\(.seven_day.used_percentage | percent)"')
+
+# --- モデル / effort / fast mode（オンのときだけ）---
+model=$(field '.model.display_name // "Claude"')
+model="${model/ context)/)}"   # "(1M context)" を "(1M)" に縮める
+effort=$(field '.effort.level // empty')
+fast=$(field 'if .fast_mode then "fast" else empty end')
+
+# --- ブランチ / ディレクトリ ---
+directory=$(field '.workspace.current_dir // .cwd // empty')
+branch=$(git -C "${directory:-.}" --no-optional-locks symbolic-ref --short HEAD 2>/dev/null)
+tilde='~'
+directory="${directory/#$HOME/$tilde}"
+
+# --- セッション名 ---
+session=$(field '.session_name // empty')
+
+# --- 料金 / トークン ---
+cost=$(field '.cost.total_cost_usd // 0' | awk '{
+  if ($1 > 0 && $1 < 0.01) printf "<$0.01"; else printf "$%.2f", $1
+}')
+short_number() { awk '{ if ($1 >= 1000) printf "%.1fk", $1 / 1000; else printf "%d", $1 }'; }
+tokens_in=$(field '.context_window.total_input_tokens // 0' | short_number)
+tokens_out=$(field '.context_window.total_output_tokens // 0' | short_number)
+
+# --- 組み立て（空の項目は飛ばす）---
+join_by() {   # join_by 区切り文字 要素...
+  local separator="$1" joined="" item
+  shift
+  for item in "$@"; do
+    [ -n "$item" ] && joined="${joined:+$joined$separator}$item"
+  done
+  printf '%s' "$joined"
+}
+
+join_by " | " \
+  "$(join_by " " "$context" "$elapsed" "$limits")" \
+  "$(join_by " " "$model" "$effort" "$fast")" \
+  "$(join_by " " "$branch" "$directory")" \
+  "$session" \
+  "$cost in:$tokens_in/out:$tokens_out"
+echo
+```
+
+:::
+
+### 3. 単体で動かしてみる
+
+設定に登録する前に、サンプルの JSON を流して確かめます。
+
+```bash
+echo '{"model":{"display_name":"Opus 5.5"},"effort":{"level":"medium"},"workspace":{"current_dir":"/tmp"},"session_name":"テスト","context_window":{"used_percentage":18,"total_input_tokens":177900,"total_output_tokens":200},"rate_limits":{"five_hour":{"used_percentage":17},"seven_day":{"used_percentage":35}},"cost":{"total_cost_usd":3.98}}' | bash ~/.claude/statusline-command.sh
+```
+
+次の 1 行が出れば動いています。サンプルには会話ログが無いので、経過時間は出ません。
+
+```
+18% 17%/35% | Opus 5.5 medium | /tmp | テスト | $3.98 in:177.9k/out:200
+```
+
+### 4. settings.json に登録する
+
+`~/.claude/settings.json` に `statusLine` を足します。すでにほかの設定があるときは、`statusLine` の部分だけを追加してください。
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "bash ~/.claude/statusline-command.sh",
+    "refreshInterval": 30
+  }
+}
+```
+
+`refreshInterval` は、指定した秒数ごとにスクリプトを実行し直す設定です。ステータスラインは、応答が届いたときなどに更新されます。放置している間は更新のきっかけがほとんど無く、経過時間が止まって見えます。30 秒ごとに動かしておくと、放置中も時間が進みます。
+
+保存すると、Claude Code が設定を読み直して表示を始めます。
+
+### 5. セッションに名前を付ける
+
+```
+/rename statusline の改善
+```
+
+名前を付けなくても、Claude Code が自動で付けたタイトルがあれば、それが表示されます。自分で付けた名前があるときは、そちらが優先されます。
+
+### Claude Code に作ってもらう場合
+
+スクリプトを貼らずに、Claude Code に頼んで作ることもできます。次のプロンプトを貼ります。細部は変わるかもしれませんが、並びと項目は同じになります。
+
+```text
+Claude Code のステータスラインを作ってください。
+~/.claude/statusline-command.sh に bash と jq で書き、~/.claude/settings.json の statusLine に登録します。
+
+表示は次の 1 行です。
+18% 8m 17%/35% | Opus 5.5 medium | main ~/.claude | セッション名 | $3.98 in:177.9k/out:200
+
+左から順に:
+1. コンテキスト使用率（context_window.used_percentage）
+2. 最後の応答が終わってからの経過時間。transcript_path のファイルの末尾 2MB だけを読み、
+   最後の "subtype":"turn_duration" か "stop_reason":"end_turn" の行の timestamp（UTC）から計算する。
+   <1m / 8m / 1h05m の形で出す
+3. 5 時間枠/7 日枠の使用率（rate_limits.five_hour と seven_day の used_percentage）。
+   片方だけ無ければ "-"、両方無ければ表示しない
+4. モデル名、effort.level、fast_mode が true のときだけ fast
+5. git ブランチ、ディレクトリ（ホームは ~ に短縮）
+6. session_name
+7. cost.total_cost_usd（0.01 ドル未満は <$0.01）、入力と出力のトークン数（1000 以上は k 表記）
+
+グループの間は " | "、グループの中は空白で区切り、値が無い項目は詰めてください。
+statusLine の refreshInterval は 30 にしてください。
+書き終えたら、値が欠けた JSON も含めてテスト入力を流し、表示が崩れないことを確かめてください。
+```
+
+## 4 つの数字の読み方
+
+### コンテキスト使用率
+
+自動圧縮（auto-compact）が有効なら、自動圧縮の基準になるサイズに対する割合です。モデルの最大サイズに対する割合ではありません。この数え方は v2.1.336 からで、それより前は最大サイズに対する割合でした。
+
+### 経過時間
+
+「セッションを始めてから」ではなく、「最後の応答が終わってから」の時間です。応答の生成中は、ひとつ前の応答が終わってからの時間になります。最初の応答が終わるまでは表示されません。
+
+この値はステータスラインに直接は渡されないので、会話ログ（`transcript_path` のファイル）から計算しています。ログの形式は公開された仕様ではなく、将来の更新で変わる可能性があります。経過時間だけが出なくなったら、ここを疑ってください。
+
+会話ログは長く使うと大きくなります。手元で最大のものは約 142MB でした。全体を読むと更新のたびに待たされるので、末尾の 2MB だけを読んでいます。この 142MB のログでも、実行時間は約 0.2 秒でした。
+
+### 5 時間枠と 7 日枠
+
+どちらも「使った割合」です。残りではありません。
+
+公式ドキュメントによると、この値が渡されるのは claude.ai の Pro・Max・Ultra プランで、セッションの最初の応答が返ってからです。API キーで使っている場合は表示されません。片方の枠だけ値が無いときは、`-/35%` のように出します。
+
+## 残りの項目
+
+| 表示 | 意味 |
+| --- | --- |
+| `Opus 5.5 medium` | モデル名と effort。fast mode がオンのときだけ、後ろに `fast` が付く |
+| `main ~/.claude` | git ブランチとディレクトリ |
+| `statusline の改善` | セッション名 |
+| `$3.98` | セッションの料金の概算 |
+| `in:177.9k/out:200` | 直近の応答時点での、入力と出力のトークン数 |
+
+料金は、Claude Code が定価をもとに計算した値です。実際の請求額とは異なることがあり、`/clear` で新しいセッションを始めると 0 に戻ります。
+
+トークン数はセッションの累計ではありません。入力側にはキャッシュの読み書きも含まれます。
+
+## この形にした理由
+
+![2 体のキャラクターがステータスラインの帯を組み立てているイラスト](/images/claude-code-statusline-design/01.png)
+
+### よく見るものを左端に固める
+
+以前は、料金とトークン数を左端に置いていました。ところが、次の行動が変わるのはコンテキストと利用枠のほうです。そこで左端を 4 つの数字に譲り、料金とトークン数は右端に移しました。
+
+### ラベルを外す
+
+最初は `ctx:14%` と書いていましたが、左端と決めてしまえば、位置だけで意味が分かります。`ctx:` を外すと、4 つの数字がひと続きで目に入ります。
+
+### 区切りは結局 `|` に戻した
+
+`·`、`╎`、`│` と順に試し、最後は最初の `|` に戻しました。グループの間だけを `|` で区切り、グループの中は空白にしています。
+
+### 使わないものは消す
+
+`think`（拡張思考のオン・オフ）とセッション ID は外しました。セッションを見分ける役目は、36 文字の ID より、自分で付けた名前のほうが向いています。
+
+## 自分用に変える
+
+ステータスラインの仕組みは、「JSON を標準入力で受け取り、1 行を出力する」だけです。渡ってくる項目は[公式ドキュメント](https://code.claude.com/docs/en/statusline)に一覧があります。
+
+手元の実際の値を見たいときは、スクリプトの `input=$(cat)` の次に 1 行足します。
+
+```bash
+echo "$input" > ~/.claude/statusline-input.json   # 確認が終わったら、この行とファイルを消す
+```
+
+```bash
+jq . ~/.claude/statusline-input.json
+```
+
+項目名を間違えても、`jq` はエラーを出さず、その項目が表示されないだけです。新しい項目を足すときは、先に実物を見ておくと早く済みます。
+
+たとえば、次のような項目も使えます。
+
+- `rate_limits.five_hour.resets_at`: 5 時間枠がリセットされる時刻
+- `prompt_cache`: プロンプトキャッシュの状態
+- `pr.number`、`pr.review_state`: 現在のブランチの PR 番号とレビュー状態
+
+## 以前の設定
+
+2026-06 にこの記事で紹介していた設定です。考え方は「情報を多く載せ、区切り方で見やすくする」でした。
+
+![以前のステータスライン](/images/claude-code-statusline-design/02.png)
 
 ```
 in:114.5k/out:1.7k $2.02 | ctx:11% | Opus 4.8 (1M), high, think | ~/.claude | main | sid:97f7c684-b955-4e9c-a3bd-72a23665743e
 ```
 
-| 表示 | 意味 |
-| --- | --- |
-| `in:114.5k/out:1.7k $2.02` | 入力/出力トークンと概算料金 |
-| `ctx:11%` | コンテキストウィンドウ使用率 |
-| `Opus 4.8 (1M), high, think` | モデル名 / effort / thinking（fast mode はオフなので非表示） |
-| `~/.claude` | カレントディレクトリ |
-| `main` | git ブランチ |
-| `sid:97f7c684-...` | セッション ID（横断参照・ログ特定用にフル表示） |
+今の設定との違いは次のとおりです。
 
-セッション開始時刻が取れるときは、先頭に `1m23s` のような経過時間も付きます（このスクリーンショットでは出ていません）。
+| 項目 | 以前 | 今 |
+| --- | --- | --- |
+| 左端 | トークン数と料金 | コンテキスト、経過時間、5 時間枠、7 日枠 |
+| 経過時間 | セッションを始めてから | 最後の応答が終わってから |
+| 利用枠 | なし | あり |
+| セッションの見分け方 | セッション ID | セッション名 |
+| 料金 | トークン数と固定単価から計算 | `cost.total_cost_usd` |
+| `think` | 表示 | なし |
 
-ポイントは「モデルまわり」のグループです。モデル名・effort・thinking（オンのときは fast も）を `, ` でひとかたまりにし、ブロック間は ` | ` で区切る。区切りを 2 階層にするだけで、情報量が増えても「どこからどこまでが一塊か」が読み取れます。`think` と `fast` は有効なときだけ出すので、このスクリーンショットのように fast がオフなら自然に短くなります。
+以前のスクリプトには、直したほうがよい点が 2 つありました。
 
-## コピペ用：まず動くものを
+- **料金**: 特定のモデルの単価を書き込んでいたので、ほかのモデルでは合いません。累計のつもりで使っていたトークン数も、実際は直近の応答時点の値でした
+- **経過時間**: UTC の時刻を手元の時刻として読んでいたので、日本では 9 時間ずれます
 
-仕組みは後回しでまず動かしたい方向けに、再現プロンプトとスクリプト全文を置きます。
-この記事のものとは見た目がちょっと異なるものができるかもしれませんが、再現プロントで設定するのが楽だと思います。
+記録として全文を残しますが、新しく入れるなら、この記事の前半のスクリプトを使ってください。
 
-### 再現プロンプト
-
-Claude Code にそのまま貼れるプロンプトです。1 番の「実 JSON の確認」を入れておくと、フィールド名の推測ミスを防げます（手順は後述）。
-
-```text
-Claude Code のステータスラインを設定したい。次の手順で進めて。
-
-1. まず statusLine スクリプトに渡される stdin の JSON を /tmp にダンプして、
-   実際に来るフィールド名を確認して（推測で書かない）。
-2. 確認したフィールドを使って、~/.claude/statusline-command.sh を作成し、
-   settings.json の statusLine に登録して。表示したいのは次の通り:
-   - 経過時間
-   - トークン in:/out: と概算料金（0.01 ドル未満は <$0.01 と表示）
-   - コンテキスト使用率
-   - モデル名（短縮）, reasoning effort, thinking が ON のときだけ think,
-     fast mode が ON のときだけ fast（この 4 つは ", " 区切りで 1 グループ）
-   - カレントディレクトリ / git ブランチ / セッション ID
-   - グループ間は " | " 区切り
-3. effort 欠落・think/fast の ON/OFF など各パターンのテスト入力を流して、
-   出力が崩れないか確認して。
-```
-
-### スクリプト全文
-
-`~/.claude/statusline-command.sh` として保存します（セットアップ手順は下記）。
-
-:::details スクリプト全文を表示（クリックで開閉）
+:::details 以前のスクリプト全文（クリックで開閉）
 
 ```bash
 #!/bin/bash
@@ -193,227 +425,10 @@ echo "$result"
 
 :::
 
-### セットアップ手順
-
-要点だけ。
-
-1. 上のスクリプトを `~/.claude/statusline-command.sh` に保存
-2. `jq` を導入（未導入時）: `brew install jq`（macOS）/ `sudo apt install jq`（Linux）
-3. 動作確認（任意）: 下のサンプル JSON を流して 1 行出れば OK
-4. `~/.claude/settings.json` に下の `statusLine` ブロックを追加（パスは自分のホームに合わせる）
-5. 反映: スクリプトの変更は次の描画から即時反映（再起動不要）。`statusLine` を新規追加したときはセッションを開き直すと確実
-
-動作確認（手順3）:
-
-```bash
-echo '{"model":{"display_name":"Opus 4.8 (1M context)"},"context_window":{"total_input_tokens":1000,"total_output_tokens":50,"used_percentage":5,"current_usage":{}},"effort":{"level":"high"}}' | bash ~/.claude/statusline-command.sh
-# => in:1.0k/out:50 $0.02 | ctx:5% | Opus 4.8 (1M), high
-```
-
-settings.json への登録（手順4）:
-
-```json
-{
-  "statusLine": {
-    "type": "command",
-    "command": "bash /Users/<you>/.claude/statusline-command.sh"
-  }
-}
-```
-
-補足:
-
-- `command` を `bash …` で起動しているので実行権限の付与（`chmod +x`）は不要。スクリプトをパス直指定で呼ぶ場合のみ `chmod +x` する。
-- 一から作らせるなら `/statusline` に自然言語で指示すれば、スクリプト生成と settings.json への登録まで自動でやってくれる。確実性を上げたいときは「まず実 JSON をダンプして確認してから」と添えるとよい（手順は後述）。
-
-ここまでで動きます。料金はあくまで概算（単価ハードコード）です。正確な値の出し方は最後の「さらに良くする」で触れます。仕組みと設計判断が気になる方は、このまま読み進めてください。
-
-## どう値が来るのか（最小限）
-
-ステータスラインの仕組みは 1 枚で説明できます。
-
-1. `settings.json` の `statusLine` を `type: "command"` にすると、Claude Code が指定スクリプトを実行する
-2. そのとき、セッションの状態が **JSON で標準入力（stdin）に流れてくる**
-3. スクリプト側は `jq` でほしいフィールドを抜き出し、整形して 1 行を `echo` する
-
-つまり「JSON を受け取って、好きに整形して 1 行返す」だけ。あとは、どのフィールドが来るかを確認すれば書けます。
-
-## フィールド名は実 JSON で確認する
-
-フィールド名は推測で書くと間違えやすく、間違っても `jq` は空文字を返すだけなので気づきにくいです（たとえば effort の正しいパスは `.effort.level`。`.reasoning_effort` と書いても何も出ないだけ）。作る前に一度、実物をダンプして確認しておきます。スクリプトの先頭に 1 行足すだけです。
-
-```bash
-input=$(cat)
-echo "$input" > /tmp/statusline-input.json   # ← デバッグ用。確認できたら消す
-```
-
-ステータスラインは数百ミリ秒ごとに再評価されるので、数秒待てば `/tmp` にダンプされます。キー一覧を見てみます。
-
-```bash
-jq -r 'keys[]' /tmp/statusline-input.json
-```
-
-```
-context_window
-cost
-cwd
-effort
-exceeds_200k_tokens
-fast_mode
-model
-output_style
-rate_limits
-session_id
-session_name
-thinking
-transcript_path
-version
-workspace
-```
-
-`effort`・`thinking`・`fast_mode` が実在することが分かります。中身も見ます。
-
-```bash
-jq -c '.effort, .thinking, .fast_mode' /tmp/statusline-input.json
-# {"level":"high"}
-# {"enabled":true}
-# false
-```
-
-`.effort.level` / `.thinking.enabled` / `.fast_mode` を使えばよい、と確定できました。
-
-### 公式に載っているもの・いないもの
-
-2026-06-09 現在の公式ドキュメント（Claude Code の Status line ページ）と照らし合わせると、差があります。
-
-| フィールド | 公式ドキュメント | 補足 |
-| --- | --- | --- |
-| `.effort.level` | 記載あり | `low` / `medium` / `high` / `xhigh` / `max`。`/effort` でのセッション中の変更も即反映。effort 非対応モデルでは欠落 |
-| `.thinking.enabled` | 記載あり | 拡張思考の ON/OFF |
-| `.fast_mode` | 記載なし | ドキュメントには無いが、実際の JSON には存在する |
-
-`effort` と `thinking` は公式にあるのでプロンプトで頼んでも当たりやすい一方、`fast_mode` のような未ドキュメントのフィールドは、ダンプして実物を見ないと拾い損ねることがあります。
-
-## 見やすさを保つ設計判断
-
-情報を盛りつつ散らからせないために、3 つの判断をしています。
-
-### 1. 区切りを 2 階層にする
-
-すべてを ` | ` で並べると、関連の強い項目（モデル・effort・thinking・fast）まで横並びになり、視線が滑ります。そこで、関連する 4 つは `, ` でまとめて 1 グループにし、グループ間だけ ` | ` で区切ります。
-
-```
-... | Opus 4.8 (1M), high, think, fast | ~/.claude | main | ...
-```
-
-「モデルまわり」が一塊に見えるだけで、ぐっと読みやすくなります。
-
-### 2. 出すべきときだけ出す（条件表示）
-
-`think` と `fast` は ON のときだけ表示します。常に `think:off` のように状態を出すと、情報としては正確でも、9 割の時間「いつも同じ文字」が場所を取るだけです。バッジは「いつもと違うときに気づける」ことに価値があるので、オフのときは消します。
-
-```
-think+fast ON : ... | Opus 4.8 (1M), high, think, fast | ...
-両方 OFF      : ... | Opus 4.8 (1M), high | ...
-```
-
-### 3. 数値はノイズを削る
-
-- 料金は小数 2 桁（`$0.97`）。ただし 0.01 ドル未満は `<$0.01` にして、序盤に `$0.00` が並ぶのを避ける
-- トークンは `in:59.6k/out:978` のように `in:`/`out:` を前置きし、1000 以上だけ `k` 表記
-- モデル名は `Opus 4.8 (1M context)` を `Opus 4.8 (1M)` に短縮（判別はできる範囲で）
-
-どれも小さな調整ですが、合わさると 1 行の密度が一段読みやすくなります。
-
-## リファクタの一幕：AI に直させ、検証で回帰を捕まえる
-
-ここからは少し実装寄りの話です。育てる過程で、AI 駆動ならではの「型」が出たので残しておきます。
-
-### 連結ロジックの重複を 1 つに
-
-グループを `, ` でつなぐループと、最終的に全体を ` | ` でつなぐループは、区切り文字が違うだけで同じ処理でした。`join_by` という小さなヘルパーに集約して、2 か所から呼ぶ形にしています。区切りを引数にするだけで重複が消えます。
-
-```bash
-join_by() {        # join_by SEP ELEM...
-  local sep="$1"; shift
-  local out=""
-  for x in "$@"; do
-    if [ -z "$out" ]; then out="$x"; else out="${out}${sep}${x}"; fi
-  done
-  printf '%s' "$out"
-}
-```
-
-### jq 呼び出しの本数を減らす
-
-effort・thinking・fast を別々の `jq` で 3 回読んでいたのを、1 回にまとめました。ステータスラインは毎回再評価される hot path なので、サブプロセスの数は少ないほうが良いです。
-
-### IFS の落とし穴（ここがいちばんの学び）
-
-3 つを 1 回で取るとき、最初は `@tsv`（タブ区切り）でまとめて `read` しようとしました。
-
-```bash
-# これは罠
-IFS=$'\t' read -r effort thinking fast_mode < <(
-  echo "$input" | jq -r '[.effort.level // "", .thinking.enabled, .fast_mode] | @tsv'
-)
-```
-
-テストで effort が欠落するモデルを流したら、`Sonnet 4.6, false` という妙な表示が出ました。effort に `false` が入っている。
-
-原因は `IFS`。タブは「IFS 空白文字」の一種なので、先頭が空フィールド（`\tfalse\tfalse`）だと **先頭の空白が trim され、値が 1 つ左にずれます**。effort が空のはずなのに、thinking の `false` が effort に入ってしまったわけです。
-
-対策は単純で、タブ 1 行に詰めず、**1 行 1 値で出して行単位で `read`** します。空行はそのまま空文字として読まれるので、ずれません。
-
-```bash
-{ read -r effort; read -r thinking; read -r fast_mode; } < <(
-  echo "$input" | jq -r '.effort.level // "", (.thinking.enabled // false | tostring), (.fast_mode // false | tostring)'
-)
-```
-
-この回帰は「AI に整理させた直後にテストを流して」見つかりました。AI に任せる範囲を広げるほど、こうした「もっともらしいが間違い」を**自分でテストして捕まえる**工程が効いてきます。出力が崩れやすいのは、effort 欠落・think/fast の ON/OFF あたりなので、最低この 4 パターンは流すのがおすすめです。
-
-## プロンプトだけで作れるのか
-
-作れます。経路は 2 つあります。
-
-1. **`/statusline`（ビルトイン）** — 自然言語で「こう表示して」と渡すと、Claude Code が `~/.claude/` にスクリプトを生成し、`settings.json` も自動更新します（削除は `/statusline delete`）。ファイルを手で触る必要はありません
-2. **通常の会話プロンプト** — この記事のように、対話で少しずつ整える
-
-どちらもプロンプトだけで完結します。最初に貼った再現プロンプトのように「まず実 JSON をダンプして確認させる」一手を含めておくと、未ドキュメントの `fast_mode` のようなフィールドも取りこぼしにくくなります。
-
-## さらに良くする
-
-最後に、この記事のスクリプトから一段進める余地を 2 つ。
-
-### 料金は公式の値を使える
-
-このスクリプトは料金をトークン数 × 単価で手計算していますが、実は JSON に **`.cost.total_cost_usd`** が来ています。これを使えば、単価のハードコードも、モデルごとの単価差も気にせず、正確な値が出せます。
-
-```bash
-cost=$(echo "$input" | jq -r '.cost.total_cost_usd // 0 | "$" + (. * 100 | round / 100 | tostring)')
-```
-
-「自前計算 → 公式値」に置き換えると、メンテも軽くなります（学習目的で計算式を見せたいとき以外は、公式値で十分です）。
-
-### 他にも使えるフィールドがある
-
-ダンプして眺めると、ほかにも表示に使える情報が見つかります。
-
-- `rate_limits`（5 時間 / 7 日のレート上限の使用率・リセット時刻）
-- `pr`（PR 番号・URL・レビュー状態）
-- `vim.mode`（Vim モード）
-- `workspace.repo`（git origin の host / owner / name）
-- `output_style`（出力スタイル名）
-
-自分のワークフローで「画面の下にあると嬉しいもの」を選んで足していけば、ステータスラインは自分専用のダッシュボードになります。
-
 ## まとめ
 
-「見やすさを保ったまま情報を盛る」ための原則は、3 つに圧縮できます。
+- 左端の 4 つの数字で、コンテキスト、経過時間、5 時間枠、7 日枠が分かる
+- セッション名を出しておくと、並べたセッションを見分けられる
+- スクリプトを 1 本保存し、`settings.json` に `statusLine` を足せば再現できる
 
-1. **グループ化** — 区切りを 2 階層にして、関連項目を一塊に見せる
-2. **条件表示** — 常に出さず、いつもと違うときだけ出す
-3. **実物で確認** — フィールドは推測せず、実 JSON をダンプして確定する
-
-3 つめは地味ですが、説明して当てにいくより一度ダンプして見るほうが結局速いです。
+まず 4 つの数字だけを入れ、残りは好みで足し引きするのがおすすめです。
